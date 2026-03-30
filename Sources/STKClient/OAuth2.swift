@@ -1,13 +1,20 @@
-import CryptoKit
+import Crypto
 import Foundation
 
-public class OAuth2 {
-    private let verifier: String
+public struct OAuth2 {
+    public let verifier: String
 
-    public init() {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        self.verifier = base64URLEncode(Data(bytes))
+    public init(verifier: String? = nil) {
+        if let verifier = verifier {
+            self.verifier = verifier
+        } else {
+            var bytes = [UInt8](repeating: 0, count: 32)
+            var rng = SystemRandomNumberGenerator()
+            for i in 0..<bytes.count {
+                bytes[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+            self.verifier = base64URLEncode(Data(bytes))
+        }
     }
 
     public func getSigninURL() -> String {

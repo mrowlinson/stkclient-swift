@@ -6,12 +6,47 @@ public enum API {
     static let deviceSerialNumber = "ZYSQ37GQ5JQDAIKDZ3WYH6I74MJCVEGG"
     static let pid = "D21NN3GG"
 
-    static let clientInfo: [String: String] = [
-        "appName": "ShellExtension",
-        "appVersion": "1.1.1.253",
-        "os": "MacOSX_10.14.6_x64",
-        "osArchitecture": "x64",
-    ]
+    private static var osString: String {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        #if os(macOS)
+        let os = "MacOSX"
+        #elseif os(Linux)
+        let os = "Linux"
+        #else
+        let os = "Unknown"
+        #endif
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x64"
+        #endif
+        return "\(os)_\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)_\(arch)"
+    }
+
+    private static var deviceModel: String {
+        #if os(macOS)
+        return Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        #else
+        return ProcessInfo.processInfo.hostName
+        #endif
+    }
+
+    private static var clientInfo: [String: String] {
+        [
+            "appName": "ShellExtension",
+            "appVersion": "1.1.1.253",
+            "os": osString,
+            "osArchitecture": {
+                #if arch(arm64)
+                return "arm64"
+                #else
+                return "x64"
+                #endif
+            }(),
+        ]
+    }
+
+    // MARK: - Auth endpoints (no retry — auth failures are not transient)
 
     public static func tokenExchange(
         authorizationCode: String, codeVerifier: String
@@ -37,30 +72,39 @@ public enum API {
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw APIError.httpError(statusCode: statusCode, body: data)
-        }
+        try checkResponse(response, data: data)
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let accessToken = json["access_token"] as? String else {
-            throw APIError.httpError(statusCode: 200, body: data)
+            throw APIError.decodingError(
+                underlying: DecodingError.dataCorrupted(
+                    .init(codingPath: [], debugDescription: "Missing access_token in response")
+                )
+            )
         }
         return accessToken
+    }
+
+    private static func escapeXML(_ string: String) -> String {
+        string
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
     }
 
     public static func registerDeviceWithToken(accessToken: String) async throws -> DeviceInfo {
         let body = "<?xml version='1.0' encoding='UTF-8'?>\n"
             + "<request><parameters>"
-            + "<deviceType>\(deviceType)</deviceType>"
-            + "<deviceSerialNumber>\(deviceSerialNumber)</deviceSerialNumber>"
-            + "<pid>\(pid)</pid>"
-            + "<authToken>\(accessToken)</authToken>"
+            + "<deviceType>\(escapeXML(deviceType))</deviceType>"
+            + "<deviceSerialNumber>\(escapeXML(deviceSerialNumber))</deviceSerialNumber>"
+            + "<pid>\(escapeXML(pid))</pid>"
+            + "<authToken>\(escapeXML(accessToken))</authToken>"
             + "<authTokenType>AccessToken</authTokenType>"
             + "<softwareVersion>253</softwareVersion>"
-            + "<os_version>MacOSX_10.14.6_x64</os_version>"
-            + "<device_model>Maxs MacBook Pro</device_model>"
+            + "<os_version>\(escapeXML(osString))</os_version>"
+            + "<device_model>\(escapeXML(deviceModel))</device_model>"
             + "</parameters></request>"
 
         var request = URLRequest(
@@ -74,20 +118,22 @@ public enum API {
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw APIError.httpError(statusCode: statusCode, body: data)
-        }
+        try checkResponse(response, data: data)
 
         return try DeviceInfo.fromXML(data)
     }
+
+    // MARK: - STK endpoints (with retry)
 
     public static func getListOfOwnedDevices(
         signer: Signer
     ) async throws -> GetOwnedDevicesResponse {
         let data = try await stkRequest(path: "/GetListOfOwnedDevices", signer: signer, body: [:])
-        return try JSONDecoder().decode(GetOwnedDevicesResponse.self, from: data)
+        do {
+            return try JSONDecoder().decode(GetOwnedDevicesResponse.self, from: data)
+        } catch {
+            throw APIError.decodingError(underlying: error)
+        }
     }
 
     public static func getUploadUrl(
@@ -96,10 +142,17 @@ public enum API {
         let data = try await stkRequest(
             path: "/GetUploadUrl", signer: signer, body: ["fileSize": fileSize]
         )
-        return try JSONDecoder().decode(GetUploadUrlResponse.self, from: data)
+        do {
+            return try JSONDecoder().decode(GetUploadUrlResponse.self, from: data)
+        } catch {
+            throw APIError.decodingError(underlying: error)
+        }
     }
 
-    public static func uploadFile(url: String, fileSize: Int, filePath: URL) async throws {
+    public static func uploadFile(
+        url: String, fileSize: Int, filePath: URL,
+        onProgress: ((Int64, Int64) -> Void)? = nil
+    ) async throws {
         guard let uploadURL = URL(string: url) else {
             throw APIError.httpError(statusCode: 0, body: nil)
         }
@@ -111,11 +164,12 @@ public enum API {
         request.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: filePath)
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw APIError.httpError(statusCode: statusCode, body: data)
+        try await withRetry {
+            let delegate = onProgress.map { UploadProgressDelegate(onProgress: $0) }
+            let (data, response) = try await URLSession.shared.upload(
+                for: request, fromFile: filePath, delegate: delegate
+            )
+            try checkResponse(response, data: data)
         }
     }
 
@@ -141,7 +195,11 @@ public enum API {
             "targetDevices": targetDeviceSerialNumbers,
         ]
         let data = try await stkRequest(path: "/SendToKindle", signer: signer, body: body)
-        return try JSONDecoder().decode(SendToKindleResponse.self, from: data)
+        do {
+            return try JSONDecoder().decode(SendToKindleResponse.self, from: data)
+        } catch {
+            throw APIError.decodingError(underlying: error)
+        }
     }
 
     public static func logout(signer: Signer) async throws {
@@ -161,47 +219,106 @@ public enum API {
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw APIError.httpError(statusCode: statusCode, body: data)
-        }
+        try checkResponse(response, data: data)
     }
+
+    // MARK: - Internal helpers
 
     private static func stkRequest(
         path: String, signer: Signer, body: [String: Any]
     ) async throws -> Data {
-        var merged: [String: Any] = ["ClientInfo": clientInfo]
-        for (key, value) in body {
-            merged[key] = value
+        try await withRetry {
+            var merged: [String: Any] = ["ClientInfo": clientInfo]
+            for (key, value) in body {
+                merged[key] = value
+            }
+
+            let jsonData = try JSONSerialization.data(
+                withJSONObject: merged, options: [.sortedKeys]
+            )
+            guard let jsonString = String(data: jsonData, encoding: .utf8) else {
+                throw APIError.decodingError(
+                    underlying: NSError(
+                        domain: "STKClient", code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "Failed to encode JSON as UTF-8"]
+                    )
+                )
+            }
+
+            var request = URLRequest(url: URL(string: "https://stkservice.amazon.com" + path)!)
+            request.httpMethod = "POST"
+            request.httpBody = jsonData
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(
+                try signer.digestHeaderForRequest(method: "POST", path: path, postData: jsonString),
+                forHTTPHeaderField: "X-ADP-Request-Digest"
+            )
+            request.setValue(signer.adpToken, forHTTPHeaderField: "X-ADP-Authentication-Token")
+            request.setValue("en-US,*", forHTTPHeaderField: "Accept-Language")
+            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+
+            let (data, response) = try await URLSession.shared.data(for: request)
+            try checkResponse(response, data: data)
+
+            return data
         }
+    }
 
-        let jsonData = try JSONSerialization.data(
-            withJSONObject: merged, options: [.prettyPrinted, .sortedKeys]
-        )
-        let jsonString = String(data: jsonData, encoding: .utf8)!
-
-        var request = URLRequest(url: URL(string: "https://stkservice.amazon.com" + path)!)
-        request.httpMethod = "POST"
-        request.httpBody = jsonData
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(
-            try signer.digestHeaderForRequest(method: "POST", path: path, postData: jsonString),
-            forHTTPHeaderField: "X-ADP-Request-Digest"
-        )
-        request.setValue(signer.adpToken, forHTTPHeaderField: "X-ADP-Authentication-Token")
-        request.setValue("en-US,*", forHTTPHeaderField: "Accept-Language")
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw APIError.httpError(statusCode: statusCode, body: data)
+    private static func checkResponse(_ response: URLResponse, data: Data) throws {
+        if let error = APIError.fromResponse(response, data: data) {
+            throw error
         }
+    }
 
-        return data
+    private static func withRetry<T>(
+        maxAttempts: Int = 3,
+        initialDelay: TimeInterval = 1.0,
+        operation: () async throws -> T
+    ) async throws -> T {
+        var lastError: (any Error)?
+        for attempt in 0..<maxAttempts {
+            do {
+                return try await operation()
+            } catch let error as APIError where error.isRetryable {
+                lastError = error
+                if attempt < maxAttempts - 1 {
+                    let delay = initialDelay * pow(2.0, Double(attempt))
+                    let jitter = Double.random(in: 0...0.5)
+                    try await Task.sleep(nanoseconds: UInt64((delay + jitter) * 1_000_000_000))
+                }
+            } catch let error as URLError where [
+                .timedOut, .cannotConnectToHost, .networkConnectionLost,
+                .notConnectedToInternet,
+            ].contains(error.code) {
+                lastError = error
+                if attempt < maxAttempts - 1 {
+                    let delay = initialDelay * pow(2.0, Double(attempt))
+                    let jitter = Double.random(in: 0...0.5)
+                    try await Task.sleep(nanoseconds: UInt64((delay + jitter) * 1_000_000_000))
+                }
+            }
+        }
+        throw lastError!
+    }
+}
+
+// MARK: - Upload progress delegate
+
+final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let onProgress: (Int64, Int64) -> Void
+
+    init(onProgress: @escaping (Int64, Int64) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        onProgress(totalBytesSent, totalBytesExpectedToSend)
     }
 }

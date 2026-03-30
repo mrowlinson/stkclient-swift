@@ -37,7 +37,6 @@ extension DeviceInfo {
 }
 
 private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
-    private var depth = 0
     private var currentText = ""
     var elements: [String: String] = [:]
 
@@ -48,16 +47,11 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
         qualifiedName: String?,
         attributes: [String: String] = [:]
     ) {
-        depth += 1
-        if depth == 2 {
-            currentText = ""
-        }
+        currentText = ""
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if depth == 2 {
-            currentText += string
-        }
+        currentText += string
     }
 
     func parser(
@@ -66,9 +60,9 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName: String?
     ) {
-        if depth == 2 {
-            elements[elementName] = currentText
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            elements[elementName] = trimmed
         }
-        depth -= 1
     }
 }

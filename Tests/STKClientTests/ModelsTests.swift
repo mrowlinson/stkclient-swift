@@ -185,4 +185,35 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(decoded.deviceInfo.givenName, "Name")
         XCTAssertEqual(decoded.deviceInfo.homeRegion, "NA")
     }
+
+    func testDetectPDF() {
+        let data = Data([0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x34])  // %PDF-1.4
+        XCTAssertEqual(FileFormat.detect(from: data), .pdf)
+    }
+
+    func testDetectEPUB() {
+        // ZIP header + mimetype at offset 30
+        var data = Data([0x50, 0x4B, 0x03, 0x04])  // PK\x03\x04
+        data.append(Data(repeating: 0, count: 26))   // local file header padding
+        data.append(Data("mimetype".utf8))            // filename
+        XCTAssertEqual(FileFormat.detect(from: data), .epub)
+    }
+
+    func testDetectMOBI() {
+        var data = Data(repeating: 0, count: 60)
+        data.append(Data("BOOKMOBI".utf8))
+        XCTAssertEqual(FileFormat.detect(from: data), .mobi)
+    }
+
+    func testDetectUnknown() {
+        let data = Data("Hello, World!".utf8)
+        XCTAssertNil(FileFormat.detect(from: data))
+    }
+
+    func testFormatFromExtension() {
+        XCTAssertEqual(FileFormat.fromExtension("epub"), .epub)
+        XCTAssertEqual(FileFormat.fromExtension("PDF"), .pdf)
+        XCTAssertEqual(FileFormat.fromExtension("mobi"), .mobi)
+        XCTAssertNil(FileFormat.fromExtension("txt"))
+    }
 }
