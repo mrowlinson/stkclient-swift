@@ -6,7 +6,7 @@ Bypasses the 10MB email attachment limit by using Amazon's direct STK API with O
 
 ## Requirements
 
-- macOS 13+
+- macOS 13+ or Linux (with `libssl-dev`)
 - Swift 5.9+
 
 ## Installation
@@ -16,6 +16,12 @@ git clone https://github.com/youruser/stkclient-swift.git
 cd stkclient-swift
 swift build -c release
 # Binary is at .build/release/stk
+```
+
+On Linux, install OpenSSL development headers first:
+
+```bash
+sudo apt install libssl-dev  # Debian/Ubuntu
 ```
 
 ## CLI Usage
@@ -34,19 +40,28 @@ Opens the OAuth2 flow. Sign in via the printed URL, then paste the redirect URL 
 
 ```bash
 stk devices
+stk devices -v  # show device capabilities
 ```
 
 ### Send a File
 
 ```bash
-stk send --title "My Book" --author "Author Name" --format mobi book.mobi DEVICE_SERIAL
+stk send --title "My Book" --author "Author Name" -t DEVICE_SERIAL book.epub
 ```
 
-Send to all devices:
+Send to all devices (format auto-detected from file content or extension):
 
 ```bash
-stk send --title "My Book" --author "Author Name" --format mobi book.mobi all
+stk send -t all book.epub
 ```
+
+Send multiple files concurrently:
+
+```bash
+stk send -t all book1.epub book2.pdf book3.mobi
+```
+
+Title defaults to the filename and author defaults to "Unknown" when omitted. Format is auto-detected via magic bytes (PDF, EPUB, MOBI) or file extension, and can be overridden with `--format`.
 
 ### Logout
 
@@ -70,7 +85,7 @@ let url = oauth.getSigninURL()
 let client = try await oauth.createClient(redirectURL: redirectURL)
 try client.save(to: clientFileURL)
 
-// Send a file
+// Send a file with progress tracking
 let client = try Client.load(from: clientFileURL)
 let devices = try await client.getOwnedDevices()
 let sku = try await client.sendFile(
@@ -78,8 +93,17 @@ let sku = try await client.sendFile(
     targetDeviceSerialNumbers: devices.map(\.deviceSerialNumber),
     author: "Author",
     title: "Title",
-    format: "mobi"
+    format: "EPUB",
+    onProgress: { sent, total in
+        print("\(sent)/\(total) bytes")
+    }
 )
+
+// The OAuth2 verifier can be persisted for multi-step flows (e.g. iOS apps)
+let oauth = OAuth2()
+let verifier = oauth.verifier  // save this
+// ... later, restore it ...
+let oauth = OAuth2(verifier: savedVerifier)
 ```
 
 ## Architecture
@@ -88,13 +112,15 @@ let sku = try await client.sendFile(
 |---|---|
 | `STKClient` | Library target with all API, auth, and signing logic |
 | `stk` | CLI executable using swift-argument-parser |
+| `COpenSSL` | System library target for OpenSSL on Linux |
 
 ### Key Files
 
-- **Signer.swift** — RSA PKCS#1 v1.5 request signing (custom padding matching Amazon's non-standard format)
-- **API.swift** — HTTP endpoints using async/await URLSession
-- **OAuth2.swift** — OAuth2 PKCE authentication flow
-- **Client.swift** — High-level client with JSON serialization
+- **Signer.swift** — RSA PKCS#1 v1.5 request signing (Security framework on macOS, OpenSSL on Linux)
+- **API.swift** — HTTP endpoints with async/await, retry with exponential backoff
+- **OAuth2.swift** — OAuth2 PKCE authentication flow with persistable verifier
+- **Client.swift** — High-level client with file format detection, device caching, and progress tracking
+- **Errors.swift** — Categorized errors (auth, server, decoding) with retry classification
 - **Models.swift** — Codable data models for API requests/responses
 - **XMLParsing.swift** — SAX parser for device registration XML responses
 
@@ -104,10 +130,11 @@ let sku = try await client.sendFile(
 swift test
 ```
 
-15 tests covering:
+20 tests covering:
 - RSA signing verified against known Python output (exact byte match)
 - JSON/XML model deserialization
 - OAuth2 URL generation and authorization code parsing
+- File format detection (PDF, EPUB, MOBI magic bytes)
 
 ## License
 
