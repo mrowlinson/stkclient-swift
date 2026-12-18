@@ -22,11 +22,35 @@ public enum APIError: Error, LocalizedError {
         case .httpError(let statusCode, let body),
              .authenticationRequired(let statusCode, let body),
              .serverError(let statusCode, let body):
-            let bodyStr = body.flatMap { String(data: $0, encoding: .utf8) } ?? "<no body>"
-            return "HTTP Error \(statusCode): \(bodyStr)"
+            return "HTTP Error \(statusCode): \(Self.detailString(for: body))"
         case .decodingError(let underlying):
             return "Decoding error: \(underlying.localizedDescription)"
         }
+    }
+
+    /// Renders a response body for diagnostics (upstream #202 slice): JSON bodies are
+    /// re-serialized, other bodies are lossy UTF-8 decoded and JSON-quoted. Only a
+    /// nil body renders as `<no body>`; present-but-invalid data is never hidden.
+    static func detailString(for body: Data?) -> String {
+        guard let body else { return "<no body>" }
+        if let parsed = try? JSONSerialization.jsonObject(with: body),
+           let reserialized = try? JSONSerialization.data(
+               withJSONObject: parsed, options: [.sortedKeys]
+           ),
+           let text = String(data: reserialized, encoding: .utf8) {
+            return text
+        }
+        let lossyText = String(decoding: body, as: UTF8.self)
+        // JSONSerialization rejects top-level fragments, so quote by wrapping in a
+        // one-element array and stripping the brackets.
+        if let wrapped = try? JSONSerialization.data(
+            withJSONObject: [lossyText], options: [.withoutEscapingSlashes]
+        ),
+           let wrappedText = String(data: wrapped, encoding: .utf8),
+           wrappedText.count >= 2 {
+            return String(wrappedText.dropFirst().dropLast())
+        }
+        return lossyText
     }
 
     static func fromResponse(_ response: URLResponse, data: Data) -> APIError? {

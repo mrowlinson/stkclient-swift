@@ -116,6 +116,9 @@ struct Send: AsyncParsableCommand {
     @Option(help: "File format (e.g., epub, pdf, mobi). Auto-detected if omitted.")
     var format: String?
 
+    @Flag(help: "Convert PDFs to Kindle format instead of preserving their page layout")
+    var forceConvert: Bool = false
+
     @Option(name: .shortAndLong, parsing: .upToNextOption,
             help: "Device serial numbers or \"all\"")
     var target: [String]
@@ -176,6 +179,7 @@ struct Send: AsyncParsableCommand {
                 author: resolvedAuthor,
                 title: resolvedTitle,
                 format: resolvedFormat,
+                forceConvert: forceConvert,
                 onProgress: progress
             )
         } else {
@@ -201,7 +205,8 @@ struct Send: AsyncParsableCommand {
                             targetDeviceSerialNumbers: targets,
                             author: info.author,
                             title: info.title,
-                            format: info.format
+                            format: info.format,
+                            forceConvert: forceConvert
                         )
                         FileHandle.standardError.write(
                             Data("Sent: \(info.url.lastPathComponent)\n".utf8)

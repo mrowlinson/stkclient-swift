@@ -153,6 +153,7 @@ public struct Client {
         author: String,
         title: String,
         format: String,
+        forceConvert: Bool = false,
         onProgress: ((Int64, Int64) -> Void)? = nil
     ) async throws -> String {
         guard let values = try? filePath.resourceValues(forKeys: [.fileSizeKey]),
@@ -176,7 +177,9 @@ public struct Client {
             targetDeviceSerialNumbers: targetDeviceSerialNumbers,
             author: author,
             title: title,
-            format: format
+            format: format,
+            fileSize: fileSize,
+            forceConvert: forceConvert
         )
         return result.sku
     }

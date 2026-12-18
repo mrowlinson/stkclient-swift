@@ -31,7 +31,7 @@ public enum API {
         #endif
     }
 
-    private static var clientInfo: [String: String] {
+    static var clientInfo: [String: String] {
         [
             "appName": "ShellExtension",
             "appVersion": "1.1.1.253",
@@ -125,10 +125,57 @@ public enum API {
 
     // MARK: - STK endpoints (with retry)
 
+    static let kindleDocsBaseURL = "https://kd.amazon.com"
+    static let getDeviceListPath = "/import/kindle-doc/get-device-list"
+    static let uploadURLPath = "/import/upload-url"
+    static let sendToKindlePath = "/import/kindle-doc/send-to-kindle"
+
+    // Pure request-body builders (Kindle Docs API, upstream #210/#201). Kept free of
+    // signing/network so tests can pin the exact wire contract; `stkRequest` sends
+    // these envelopes verbatim (sorted-keys JSON, sign-exactly-what-is-sent).
+
+    static func deviceListRequestBody() -> [String: Any] {
+        ["clientInfo": clientInfo]
+    }
+
+    static func uploadURLRequestBody(fileSize: Int) -> [String: Any] {
+        ["clientInfo": clientInfo, "fileSize": fileSize]
+    }
+
+    static func sendToKindleRequestBody(
+        stkToken: String,
+        targetDeviceSerialNumbers: [String],
+        author: String,
+        title: String,
+        format: String,
+        fileSize: Int,
+        forceConvert: Bool,
+        sendTimeMillis: Int64
+    ) -> [String: Any] {
+        [
+            "clientInfo": clientInfo,
+            "documentMetadata": [
+                "author": author,
+                "crc32": 0,
+                "inputFormat": format,
+                "title": title,
+            ],
+            "archive": true,
+            "fileSize": fileSize,
+            "forceConvert": forceConvert,
+            "sendTimeMillis": sendTimeMillis,
+            "shouldExtractWebContent": false,
+            "stkToken": stkToken,
+            "targetDevices": targetDeviceSerialNumbers,
+        ]
+    }
+
     public static func getListOfOwnedDevices(
         signer: Signer
     ) async throws -> GetOwnedDevicesResponse {
-        let data = try await stkRequest(path: "/GetListOfOwnedDevices", signer: signer, body: [:])
+        let data = try await stkRequest(
+            path: getDeviceListPath, signer: signer, body: deviceListRequestBody()
+        )
         do {
             return try JSONDecoder().decode(GetOwnedDevicesResponse.self, from: data)
         } catch {
@@ -140,7 +187,7 @@ public enum API {
         signer: Signer, fileSize: Int
     ) async throws -> GetUploadUrlResponse {
         let data = try await stkRequest(
-            path: "/GetUploadUrl", signer: signer, body: ["fileSize": fileSize]
+            path: uploadURLPath, signer: signer, body: uploadURLRequestBody(fileSize: fileSize)
         )
         do {
             return try JSONDecoder().decode(GetUploadUrlResponse.self, from: data)
@@ -179,22 +226,24 @@ public enum API {
         targetDeviceSerialNumbers: [String],
         author: String,
         title: String,
-        format: String
+        format: String,
+        fileSize: Int,
+        forceConvert: Bool = false
     ) async throws -> SendToKindleResponse {
-        let body: [String: Any] = [
-            "DocumentMetadata": [
-                "author": author,
-                "crc32": 0,
-                "inputFormat": format,
-                "title": title,
-            ],
-            "archive": true,
-            "deliveryMechanism": "WIFI",
-            "outputFormat": "MOBI",
-            "stkToken": stkToken,
-            "targetDevices": targetDeviceSerialNumbers,
-        ]
-        let data = try await stkRequest(path: "/SendToKindle", signer: signer, body: body)
+        // Generated once, before the retry loop inside stkRequest, so every retry
+        // of this send carries the same sendTimeMillis (upstream #210 contract).
+        let sendTimeMillis = Int64(Date().timeIntervalSince1970 * 1000)
+        let body = sendToKindleRequestBody(
+            stkToken: stkToken,
+            targetDeviceSerialNumbers: targetDeviceSerialNumbers,
+            author: author,
+            title: title,
+            format: format,
+            fileSize: fileSize,
+            forceConvert: forceConvert,
+            sendTimeMillis: sendTimeMillis
+        )
+        let data = try await stkRequest(path: sendToKindlePath, signer: signer, body: body)
         do {
             return try JSONDecoder().decode(SendToKindleResponse.self, from: data)
         } catch {
@@ -228,13 +277,11 @@ public enum API {
         path: String, signer: Signer, body: [String: Any]
     ) async throws -> Data {
         try await withRetry {
-            var merged: [String: Any] = ["ClientInfo": clientInfo]
-            for (key, value) in body {
-                merged[key] = value
-            }
-
+            // `body` is the complete envelope built by the *RequestBody builders
+            // (including `clientInfo`); serialization is sorted-keys and the exact
+            // serialized string is what gets signed below.
             let jsonData = try JSONSerialization.data(
-                withJSONObject: merged, options: [.sortedKeys]
+                withJSONObject: body, options: [.sortedKeys]
             )
             guard let jsonString = String(data: jsonData, encoding: .utf8) else {
                 throw APIError.decodingError(
@@ -245,7 +292,7 @@ public enum API {
                 )
             }
 
-            var request = URLRequest(url: URL(string: "https://stkservice.amazon.com" + path)!)
+            var request = URLRequest(url: URL(string: kindleDocsBaseURL + path)!)
             request.httpMethod = "POST"
             request.httpBody = jsonData
             request.setValue("application/json", forHTTPHeaderField: "Accept")
