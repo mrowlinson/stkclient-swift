@@ -2,8 +2,12 @@ import Foundation
 
 extension DeviceInfo {
     public static func fromXML(_ data: Data) throws -> DeviceInfo {
-        // Reject DOCTYPE declarations (upstream #213) before parsing so entity
-        // expansion payloads never reach XMLParser.
+        // Layer 1 (cheap gate): reject DOCTYPE in UTF-8-decodable payloads before
+        // parsing. Divergence from upstream defusedxml (#213, `forbid_dtd=False`):
+        // defusedxml allows a bare `<!DOCTYPE response>` with no entities and does
+        // not text-match inside CDATA/comments; this pre-scan rejects every
+        // DOCTYPE and can false-positive on the literal text there. Intentionally
+        // stricter (safe side); see README.
         let payloadText = String(decoding: data, as: UTF8.self)
         if payloadText.range(of: "<!DOCTYPE", options: [.caseInsensitive]) != nil {
             throw ClientError.xmlParsingFailed(
@@ -14,7 +18,18 @@ extension DeviceInfo {
         let delegate = DeviceInfoXMLDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        guard parser.parse() else {
+        // Layer 2: parser-event rejection (defusedxml semantics). A non-UTF-8
+        // encoding (e.g. UTF-16 with BOM) hides the DOCTYPE from the text
+        // pre-scan but not from libxml2, so the delegate aborts on any
+        // entity/DTD declaration and external entities are never resolved.
+        parser.shouldResolveExternalEntities = false
+        let parsed = parser.parse()
+        if delegate.foundForbiddenDeclaration {
+            throw ClientError.xmlParsingFailed(
+                "EntitiesForbidden: entity/DTD declarations are not allowed"
+            )
+        }
+        guard parsed else {
             throw ClientError.xmlParsingFailed(
                 "XML parse failed: \(parser.parserError?.localizedDescription ?? "unknown error")"
             )
@@ -52,6 +67,57 @@ extension DeviceInfo {
 private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
     private var currentText = ""
     var elements: [String: String] = [:]
+    var foundForbiddenDeclaration = false
+
+    private func reject(_ parser: XMLParser) {
+        foundForbiddenDeclaration = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundInternalEntityDeclarationWithName name: String,
+        value: String?
+    ) {
+        reject(parser)
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundExternalEntityDeclarationWithName name: String,
+        publicId: String?,
+        systemId: String?
+    ) {
+        reject(parser)
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundUnparsedEntityDeclarationWithName name: String,
+        publicId: String?,
+        systemId: String?,
+        notationName: String?
+    ) {
+        reject(parser)
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundNotationDeclarationWithName name: String,
+        publicId: String?,
+        systemId: String?
+    ) {
+        reject(parser)
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        resolveExternalEntityName name: String,
+        systemId: String?
+    ) -> Data? {
+        reject(parser)
+        return nil
+    }
 
     func parser(
         _ parser: XMLParser,

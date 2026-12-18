@@ -47,6 +47,11 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(deviceInfo.homeRegion, "NA")
     }
 
+    // Fixture shape (full RSA key, extra fields such as
+    // store_authentication_cookie/country_of_residence) matches a real Amazon
+    // register response; provenance is not recorded in-repo. The `parse()`
+    // success guard (#213) is kept regardless: it only rejects malformed XML,
+    // which real responses are not.
     // swiftlint:disable line_length
     func testDeviceInfoFromXML() throws {
         let xml = """
@@ -231,6 +236,21 @@ final class ModelsTests: XCTestCase {
     func testDeviceInfoFromXMLRejectsLowercaseDoctype() {
         let xml = "<!doctype response [<!entity secret \"expanded\">]><response>&secret;</response>"
         XCTAssertThrowsError(try DeviceInfo.fromXML(Data(xml.utf8))) { error in
+            guard case ClientError.xmlParsingFailed(let message) = error else {
+                return XCTFail("Expected ClientError.xmlParsingFailed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("EntitiesForbidden"), "Unexpected message: \(message)")
+        }
+    }
+
+    // UTF-16LE with BOM hides `<!DOCTYPE` from the UTF-8 text pre-scan
+    // (interleaved NULs); libxml2 auto-detects the encoding, so rejection must
+    // come from the parser-delegate layer.
+    func testDeviceInfoFromXMLRejectsUTF16EncodedEntities() throws {
+        let xml = "<!DOCTYPE response [<!ENTITY secret \"expanded\">]><response>&secret;</response>"
+        var data = Data([0xFF, 0xFE]) // UTF-16LE BOM
+        data.append(try XCTUnwrap(xml.data(using: .utf16LittleEndian)))
+        XCTAssertThrowsError(try DeviceInfo.fromXML(data)) { error in
             guard case ClientError.xmlParsingFailed(let message) = error else {
                 return XCTFail("Expected ClientError.xmlParsingFailed, got \(error)")
             }
