@@ -116,7 +116,7 @@ struct Send: AsyncParsableCommand {
     @Option(help: "File format (e.g., epub, pdf, mobi). Auto-detected if omitted.")
     var format: String?
 
-    @Flag(help: "Convert PDFs to Kindle format instead of preserving their page layout")
+    @Flag(help: "Request server-side conversion (PDF page layout is preserved unless set)")
     var forceConvert: Bool = false
 
     @Option(name: .shortAndLong, parsing: .upToNextOption,
@@ -197,6 +197,7 @@ struct Send: AsyncParsableCommand {
                 Data("Uploading \(fileInfos.count) files...\n".utf8)
             )
 
+            let forceConvert = self.forceConvert
             try await withThrowingTaskGroup(of: String.self) { group in
                 for info in fileInfos {
                     group.addTask {

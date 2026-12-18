@@ -8,8 +8,14 @@ Bypasses the 10MB email attachment limit by using Amazon's direct STK API with O
 
 - Original port base: `0120fc1` (2023-02-10, no tag; functionally v0.1.1).
 - Current upstream pin: `eef32e1adbe50e5f038170b51d25bc6cb9b9ce4c` (2026-12-06), latest release `v0.3.0` (`2bce043`, 2026-10-13).
-- Backported since the original base: Kindle Docs API migration (`328dbdd`, #210) with PDF `forceConvert` (`50a4b27`, #201) — delivery now targets `https://kd.amazon.com` (`/import/kindle-doc/get-device-list`, `/import/upload-url`, `/import/kindle-doc/send-to-kindle`) — plus the `APIError` detail slice (`8c87f22`, #202) and XML DOCTYPE/entity rejection (`f44f56e`, #213). Swift-only divergences (retry/backoff, upload progress, logging, device cache, format auto-detection, sorted-keys signing) are preserved; see the audit report for details.
-- Live `kd.amazon.com` acceptance is pending owner verification (a real device send); old `stkservice.amazon.com` endpoints are no longer used.
+- Backported since the original base: Kindle Docs API migration (`328dbdd`, #210) with PDF `forceConvert` (`50a4b27`, #201) — delivery now targets `https://kd.amazon.com` (`/import/kindle-doc/get-device-list`, `/import/upload-url`, `/import/kindle-doc/send-to-kindle`) — plus the `APIError` detail slice (`8c87f22`, #202) and XML DOCTYPE/entity rejection (`f44f56e`, #213). Swift-only divergences (retry/backoff, upload progress, logging, device cache, format auto-detection, sorted-keys signing) are preserved.
+- **Breaking change:** `API.sendToKindle` now requires `fileSize:` (upstream `328dbdd`); this is source-incompatible, so consumers should bump their major version when releasing against this change. `Client.sendFile` remains source-compatible (`forceConvert` is defaulted).
+- Live `kd.amazon.com` acceptance is pending owner verification (a real device send); old `stkservice.amazon.com` endpoints are no longer used in `Sources/` (grep-verified, and the `makeEnvelope` tests pin `kd.amazon.com` URLs and exact signed bytes).
+
+### Accepted divergences
+
+- **XML hardening (#213):** the DOCTYPE pre-scan is stricter than defusedxml (`forbid_dtd=False`): a bare `<!DOCTYPE response>` with no entities is rejected here, and the literal text `<!DOCTYPE` inside CDATA/comments false-positives. Safe-side behavior, documented in `XMLParsing.swift`; parser-level delegate rejection covers non-UTF-8 encodings the text scan cannot see.
+- **`APIError` detail formatting (#202 / `8c87f22`):** upstream `json.dumps` defaults emit `", "`/`": "` separators and escape non-ASCII (`ensure_ascii=True`, e.g. `\ufffd`); Swift emits compact separators, sorted keys, and raw non-ASCII. Content-identical diagnostics; matching Python byte-for-byte would need a hand-written serializer.
 
 ## Requirements
 
@@ -137,9 +143,9 @@ let oauth = OAuth2(verifier: savedVerifier)
 swift test
 ```
 
-34 tests covering:
+Tests covering:
 - RSA signing verified against known Python output (exact byte match)
-- Kindle Docs API request bodies/paths pinned via the builder seam (device list, upload URL, send-to-Kindle incl. `forceConvert`)
+- Kindle Docs API request bodies/paths pinned via the builder seam, plus exact serialized bytes, URL/method/body, and legacy-key absence via the `makeEnvelope` seam (device list, upload URL, send-to-Kindle incl. `forceConvert`); `sendTimeMillis` truncation/stability; `APIError.fromResponse` status mapping
 - `APIError` detail rendering (JSON re-serialization, quoted lossy fallback)
 - JSON/XML model deserialization, including DOCTYPE/entity rejection
 - OAuth2 URL generation and authorization code parsing
