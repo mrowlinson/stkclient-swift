@@ -4,6 +4,13 @@ A Swift library and CLI for Amazon's "Send to Kindle" service. Port of [stkclien
 
 Bypasses the 10MB email attachment limit by using Amazon's direct STK API with OAuth2 authentication and RSA-signed requests.
 
+## Upstream tracking
+
+- Original port base: `0120fc1` (2023-02-10, no tag; functionally v0.1.1).
+- Current upstream pin: `eef32e1adbe50e5f038170b51d25bc6cb9b9ce4c` (2026-12-06), latest release `v0.3.0` (`2bce043`, 2026-10-13).
+- Backported since the original base: Kindle Docs API migration (`328dbdd`, #210) with PDF `forceConvert` (`50a4b27`, #201) — delivery now targets `https://kd.amazon.com` (`/import/kindle-doc/get-device-list`, `/import/upload-url`, `/import/kindle-doc/send-to-kindle`) — plus the `APIError` detail slice (`8c87f22`, #202) and XML DOCTYPE/entity rejection (`f44f56e`, #213). Swift-only divergences (retry/backoff, upload progress, logging, device cache, format auto-detection, sorted-keys signing) are preserved; see the audit report for details.
+- Live `kd.amazon.com` acceptance is pending owner verification (a real device send); old `stkservice.amazon.com` endpoints are no longer used.
+
 ## Requirements
 
 - macOS 13+ or Linux (with `libssl-dev`)
@@ -61,7 +68,7 @@ Send multiple files concurrently:
 stk send -t all book1.epub book2.pdf book3.mobi
 ```
 
-Title defaults to the filename and author defaults to "Unknown" when omitted. Format is auto-detected via magic bytes (PDF, EPUB, MOBI) or file extension, and can be overridden with `--format`.
+Title defaults to the filename and author defaults to "Unknown" when omitted. Format is auto-detected via magic bytes (PDF, EPUB, MOBI) or file extension, and can be overridden with `--format`. PDFs keep their page layout by default; pass `--force-convert` to convert them to Kindle format instead.
 
 ### Logout
 
@@ -130,9 +137,11 @@ let oauth = OAuth2(verifier: savedVerifier)
 swift test
 ```
 
-20 tests covering:
+34 tests covering:
 - RSA signing verified against known Python output (exact byte match)
-- JSON/XML model deserialization
+- Kindle Docs API request bodies/paths pinned via the builder seam (device list, upload URL, send-to-Kindle incl. `forceConvert`)
+- `APIError` detail rendering (JSON re-serialization, quoted lossy fallback)
+- JSON/XML model deserialization, including DOCTYPE/entity rejection
 - OAuth2 URL generation and authorization code parsing
 - File format detection (PDF, EPUB, MOBI magic bytes)
 

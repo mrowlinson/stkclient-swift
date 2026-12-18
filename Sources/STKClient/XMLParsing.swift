@@ -2,10 +2,23 @@ import Foundation
 
 extension DeviceInfo {
     public static func fromXML(_ data: Data) throws -> DeviceInfo {
+        // Reject DOCTYPE declarations (upstream #213) before parsing so entity
+        // expansion payloads never reach XMLParser.
+        let payloadText = String(decoding: data, as: UTF8.self)
+        if payloadText.range(of: "<!DOCTYPE", options: [.caseInsensitive]) != nil {
+            throw ClientError.xmlParsingFailed(
+                "EntitiesForbidden: DOCTYPE declarations are not allowed"
+            )
+        }
+
         let delegate = DeviceInfoXMLDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        parser.parse()
+        guard parser.parse() else {
+            throw ClientError.xmlParsingFailed(
+                "XML parse failed: \(parser.parserError?.localizedDescription ?? "unknown error")"
+            )
+        }
 
         let e = delegate.elements
         guard let devicePrivateKey = e["device_private_key"],

@@ -216,4 +216,34 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(FileFormat.fromExtension("mobi"), .mobi)
         XCTAssertNil(FileFormat.fromExtension("txt"))
     }
+
+    // Upstream #213: entity-expansion payloads must be rejected before parsing.
+    func testDeviceInfoFromXMLRejectsEntities() {
+        let xml = "<!DOCTYPE response [<!ENTITY secret \"expanded\">]><response>&secret;</response>"
+        XCTAssertThrowsError(try DeviceInfo.fromXML(Data(xml.utf8))) { error in
+            guard case ClientError.xmlParsingFailed(let message) = error else {
+                return XCTFail("Expected ClientError.xmlParsingFailed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("EntitiesForbidden"), "Unexpected message: \(message)")
+        }
+    }
+
+    func testDeviceInfoFromXMLRejectsLowercaseDoctype() {
+        let xml = "<!doctype response [<!entity secret \"expanded\">]><response>&secret;</response>"
+        XCTAssertThrowsError(try DeviceInfo.fromXML(Data(xml.utf8))) { error in
+            guard case ClientError.xmlParsingFailed(let message) = error else {
+                return XCTFail("Expected ClientError.xmlParsingFailed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("EntitiesForbidden"), "Unexpected message: \(message)")
+        }
+    }
+
+    func testDeviceInfoFromXMLRejectsMalformedXML() {
+        let xml = "<response><device_private_key>truncated"
+        XCTAssertThrowsError(try DeviceInfo.fromXML(Data(xml.utf8))) { error in
+            guard case ClientError.xmlParsingFailed = error else {
+                return XCTFail("Expected ClientError.xmlParsingFailed, got \(error)")
+            }
+        }
+    }
 }
