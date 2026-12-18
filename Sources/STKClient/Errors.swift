@@ -31,24 +31,36 @@ public enum APIError: Error, LocalizedError {
     /// Renders a response body for diagnostics (upstream #202 slice): JSON bodies are
     /// re-serialized, other bodies are lossy UTF-8 decoded and JSON-quoted. Only a
     /// nil body renders as `<no body>`; present-but-invalid data is never hidden.
+    ///
+    /// Bare JSON fragments round-trip like Python (`123` → `123`, `"abc"` →
+    /// `"abc"`) via `.fragmentsAllowed` on both read and write (macOS 10.15+,
+    /// swift-corelibs too), and `/` is never escaped (`.withoutEscapingSlashes`),
+    /// matching Python's `json.dumps`.
+    ///
+    /// Accepted divergence from upstream `8c87f22`: Python's `json.dumps`
+    /// defaults emit `", "`/`": "` separators and escape non-ASCII
+    /// (`ensure_ascii=True`, e.g. `\ufffd` for U+FFFD); Swift emits compact
+    /// separators, sorted keys, and raw non-ASCII. Matching Python byte-for-byte
+    /// would need a hand-written serializer, so the difference is accepted here
+    /// (diagnostics only; the output is still valid JSON with identical content).
     static func detailString(for body: Data?) -> String {
         guard let body else { return "<no body>" }
-        if let parsed = try? JSONSerialization.jsonObject(with: body),
+        if let parsed = try? JSONSerialization.jsonObject(
+               with: body, options: [.fragmentsAllowed]
+           ),
            let reserialized = try? JSONSerialization.data(
-               withJSONObject: parsed, options: [.sortedKeys]
+               withJSONObject: parsed,
+               options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]
            ),
            let text = String(data: reserialized, encoding: .utf8) {
             return text
         }
         let lossyText = String(decoding: body, as: UTF8.self)
-        // JSONSerialization rejects top-level fragments, so quote by wrapping in a
-        // one-element array and stripping the brackets.
-        if let wrapped = try? JSONSerialization.data(
-            withJSONObject: [lossyText], options: [.withoutEscapingSlashes]
+        if let quoted = try? JSONSerialization.data(
+            withJSONObject: lossyText, options: [.withoutEscapingSlashes, .fragmentsAllowed]
         ),
-           let wrappedText = String(data: wrapped, encoding: .utf8),
-           wrappedText.count >= 2 {
-            return String(wrappedText.dropFirst().dropLast())
+           let text = String(data: quoted, encoding: .utf8) {
+            return text
         }
         return lossyText
     }

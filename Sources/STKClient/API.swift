@@ -220,6 +220,12 @@ public enum API {
         }
     }
 
+    /// Milliseconds since the epoch, truncated (upstream #210 uses
+    /// `time.time_ns() // 1_000_000`; truncation, not rounding).
+    static func sendTimeMillis(from date: Date) -> Int64 {
+        Int64(date.timeIntervalSince1970 * 1000)
+    }
+
     public static func sendToKindle(
         signer: Signer,
         stkToken: String,
@@ -232,7 +238,7 @@ public enum API {
     ) async throws -> SendToKindleResponse {
         // Generated once, before the retry loop inside stkRequest, so every retry
         // of this send carries the same sendTimeMillis (upstream #210 contract).
-        let sendTimeMillis = Int64(Date().timeIntervalSince1970 * 1000)
+        let millis = sendTimeMillis(from: Date())
         let body = sendToKindleRequestBody(
             stkToken: stkToken,
             targetDeviceSerialNumbers: targetDeviceSerialNumbers,
@@ -241,7 +247,7 @@ public enum API {
             format: format,
             fileSize: fileSize,
             forceConvert: forceConvert,
-            sendTimeMillis: sendTimeMillis
+            sendTimeMillis: millis
         )
         let data = try await stkRequest(path: sendToKindlePath, signer: signer, body: body)
         do {
@@ -273,39 +279,60 @@ public enum API {
 
     // MARK: - Internal helpers
 
+    /// Per-attempt serialization + request construction for `stkRequest`:
+    /// sorted-keys JSON of `body`, signed exactly as sent. Pure apart from the
+    /// injected `digestHeader` closure, so tests can pin the exact bytes and
+    /// request shape without a key or network. Returns the request and the
+    /// signed string (whose UTF-8 bytes are the request body).
+    static func makeEnvelope(
+        path: String,
+        body: [String: Any],
+        adpToken: String,
+        digestHeader: (String, String, String) throws -> String
+    ) throws -> (URLRequest, String) {
+        let jsonData = try JSONSerialization.data(
+            withJSONObject: body, options: [.sortedKeys]
+        )
+        guard let jsonString = String(data: jsonData, encoding: .utf8) else {
+            throw APIError.decodingError(
+                underlying: NSError(
+                    domain: "STKClient", code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to encode JSON as UTF-8"]
+                )
+            )
+        }
+
+        var request = URLRequest(url: URL(string: kindleDocsBaseURL + path)!)
+        request.httpMethod = "POST"
+        request.httpBody = jsonData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            try digestHeader("POST", path, jsonString),
+            forHTTPHeaderField: "X-ADP-Request-Digest"
+        )
+        request.setValue(adpToken, forHTTPHeaderField: "X-ADP-Authentication-Token")
+        request.setValue("en-US,*", forHTTPHeaderField: "Accept-Language")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+
+        return (request, jsonString)
+    }
+
     private static func stkRequest(
         path: String, signer: Signer, body: [String: Any]
     ) async throws -> Data {
         try await withRetry {
             // `body` is the complete envelope built by the *RequestBody builders
             // (including `clientInfo`); serialization is sorted-keys and the exact
-            // serialized string is what gets signed below.
-            let jsonData = try JSONSerialization.data(
-                withJSONObject: body, options: [.sortedKeys]
-            )
-            guard let jsonString = String(data: jsonData, encoding: .utf8) else {
-                throw APIError.decodingError(
-                    underlying: NSError(
-                        domain: "STKClient", code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "Failed to encode JSON as UTF-8"]
-                    )
+            // serialized string is what gets signed.
+            let (request, _) = try makeEnvelope(
+                path: path, body: body, adpToken: signer.adpToken
+            ) { method, path, postData in
+                try signer.digestHeaderForRequest(
+                    method: method, path: path, postData: postData
                 )
             }
-
-            var request = URLRequest(url: URL(string: kindleDocsBaseURL + path)!)
-            request.httpMethod = "POST"
-            request.httpBody = jsonData
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue(
-                try signer.digestHeaderForRequest(method: "POST", path: path, postData: jsonString),
-                forHTTPHeaderField: "X-ADP-Request-Digest"
-            )
-            request.setValue(signer.adpToken, forHTTPHeaderField: "X-ADP-Authentication-Token")
-            request.setValue("en-US,*", forHTTPHeaderField: "Accept-Language")
-            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-
             let (data, response) = try await URLSession.shared.data(for: request)
             try checkResponse(response, data: data)
 

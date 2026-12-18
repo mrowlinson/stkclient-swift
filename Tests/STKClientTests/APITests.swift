@@ -99,6 +99,108 @@ final class APITests: XCTestCase {
         XCTAssertEqual(try jsonObject(body), try jsonObject(expectedSendBody(format: "EPUB", forceConvert: true)))
     }
 
+    // MARK: - Exact-bytes envelope (makeEnvelope seam)
+
+    private func sendEnvelope(
+        format: String, forceConvert: Bool
+    ) throws -> (URLRequest, String) {
+        let body = API.sendToKindleRequestBody(
+            stkToken: Self.stkToken,
+            targetDeviceSerialNumbers: ["A", "B"],
+            author: "作者",
+            title: "Café ☕",
+            format: format,
+            fileSize: 5688,
+            forceConvert: forceConvert,
+            sendTimeMillis: Self.sendTimeMillis
+        )
+        return try API.makeEnvelope(
+            path: API.sendToKindlePath, body: body, adpToken: "test_adp_token"
+        ) { _, _, _ in "test_signature" }
+    }
+
+    private func expectedSignedSendBody(format: String, forceConvert: Bool) -> String {
+        let ci = API.clientInfo
+        return "{\"archive\":true,"
+            + "\"clientInfo\":{\"appName\":\"\(ci["appName"]!)\",\"appVersion\":\"\(ci["appVersion"]!)\",\"os\":\"\(ci["os"]!)\",\"osArchitecture\":\"\(ci["osArchitecture"]!)\"},"
+            + "\"documentMetadata\":{\"author\":\"作者\",\"crc32\":0,\"inputFormat\":\"\(format)\",\"title\":\"Café ☕\"},"
+            + "\"fileSize\":5688,\"forceConvert\":\(forceConvert),\"sendTimeMillis\":1791823616665,"
+            + "\"shouldExtractWebContent\":false,\"stkToken\":\"9214b056b98b44238db291b3f2bb786c\","
+            + "\"targetDevices\":[\"A\",\"B\"]}"
+    }
+
+    private func assertNoLegacyKeys(_ signed: String) {
+        for key in ["ClientInfo", "DocumentMetadata", "deliveryMechanism", "outputFormat"] {
+            XCTAssertFalse(
+                signed.contains(key),
+                "signed body must not contain legacy key \(key): \(signed)"
+            )
+        }
+    }
+
+    func testSendEnvelopeExactBytesPDFPreservingLayout() throws {
+        let (request, signed) = try sendEnvelope(format: "pdf", forceConvert: false)
+        XCTAssertEqual(signed, expectedSignedSendBody(format: "pdf", forceConvert: false))
+        XCTAssertTrue(signed.contains("\"archive\":true"))
+        XCTAssertTrue(signed.contains("\"forceConvert\":false"))
+        XCTAssertTrue(signed.contains("\"shouldExtractWebContent\":false"))
+        assertNoLegacyKeys(signed)
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://kd.amazon.com/import/kindle-doc/send-to-kindle"
+        )
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.httpBody, Data(signed.utf8))
+    }
+
+    func testSendEnvelopeExactBytesEPUBWithForceConvert() throws {
+        let (request, signed) = try sendEnvelope(format: "EPUB", forceConvert: true)
+        XCTAssertEqual(signed, expectedSignedSendBody(format: "EPUB", forceConvert: true))
+        XCTAssertTrue(signed.contains("\"archive\":true"))
+        XCTAssertTrue(signed.contains("\"forceConvert\":true"))
+        XCTAssertTrue(signed.contains("\"shouldExtractWebContent\":false"))
+        assertNoLegacyKeys(signed)
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://kd.amazon.com/import/kindle-doc/send-to-kindle"
+        )
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.httpBody, Data(signed.utf8))
+    }
+
+    func testSendTimeMillisTruncatesToWholeMillis() {
+        let date = Date(timeIntervalSince1970: 1_791_823_616.665_123_456)
+        XCTAssertEqual(API.sendTimeMillis(from: date), 1_791_823_616_665)
+    }
+
+    func testSendEnvelopeStableAcrossRetryAttempts() throws {
+        // Production captures one body (with one sendTimeMillis) per sendToKindle
+        // call and re-serializes it per retry attempt in stkRequest; two attempts
+        // over the same captured body must be byte-identical.
+        let body = API.sendToKindleRequestBody(
+            stkToken: Self.stkToken,
+            targetDeviceSerialNumbers: ["A", "B"],
+            author: "作者",
+            title: "Café ☕",
+            format: "pdf",
+            fileSize: 5688,
+            forceConvert: false,
+            sendTimeMillis: API.sendTimeMillis(
+                from: Date(timeIntervalSince1970: 1_791_823_616.665_123_456)
+            )
+        )
+        let digest: (String, String, String) throws -> String = { _, _, _ in "test_signature" }
+        let (attempt1, signed1) = try API.makeEnvelope(
+            path: API.sendToKindlePath, body: body, adpToken: "t", digestHeader: digest
+        )
+        let (attempt2, signed2) = try API.makeEnvelope(
+            path: API.sendToKindlePath, body: body, adpToken: "t", digestHeader: digest
+        )
+        XCTAssertEqual(signed1, signed2)
+        XCTAssertEqual(attempt1.httpBody, attempt2.httpBody)
+        XCTAssertTrue(signed1.contains("\"sendTimeMillis\":1791823616665"))
+    }
+
     // MARK: - APIError detail (upstream #202 slice)
 
     func testAPIErrorDetailForJSONBodyIsReserialized() {
@@ -128,6 +230,28 @@ final class APITests: XCTestCase {
         )
     }
 
+    func testAPIErrorDetailDoesNotEscapeSlashesInURL() {
+        let error = APIError.httpError(
+            statusCode: 403, body: Data(#"{"url":"https://example.com/x"}"#.utf8)
+        )
+        XCTAssertEqual(
+            error.errorDescription,
+            #"HTTP Error 403: {"url":"https://example.com/x"}"#
+        )
+        XCTAssertFalse(error.errorDescription?.contains("\\/") ?? true)
+    }
+
+    func testAPIErrorDetailBareFragmentsRoundTrip() {
+        XCTAssertEqual(
+            APIError.httpError(statusCode: 403, body: Data("123".utf8)).errorDescription,
+            "HTTP Error 403: 123"
+        )
+        XCTAssertEqual(
+            APIError.httpError(statusCode: 403, body: Data(#""abc""#.utf8)).errorDescription,
+            #"HTTP Error 403: "abc""#
+        )
+    }
+
     func testAPIErrorCategoriesAndRetryabilityPreserved() {
         XCTAssertTrue(APIError.serverError(statusCode: 500, body: nil).isRetryable)
         XCTAssertTrue(APIError.httpError(statusCode: 503, body: nil).isRetryable)
@@ -137,5 +261,42 @@ final class APITests: XCTestCase {
             APIError.authenticationRequired(statusCode: 401, body: Data(#"{"error":"x"}"#.utf8)).errorDescription,
             #"HTTP Error 401: {"error":"x"}"#
         )
+    }
+
+    func testFromResponseMapping() {
+        func response(_ statusCode: Int) -> HTTPURLResponse {
+            HTTPURLResponse(
+                url: URL(string: "https://example.com")!,
+                statusCode: statusCode, httpVersion: nil, headerFields: nil
+            )!
+        }
+        let body = Data()
+        switch APIError.fromResponse(response(401), data: body) {
+        case .authenticationRequired(let code, _):
+            XCTAssertEqual(code, 401)
+        default:
+            XCTFail("401 should map to authenticationRequired")
+        }
+        switch APIError.fromResponse(response(403), data: body) {
+        case .authenticationRequired(let code, _):
+            XCTAssertEqual(code, 403)
+        default:
+            XCTFail("403 should map to authenticationRequired")
+        }
+        for status in [500, 503] {
+            switch APIError.fromResponse(response(status), data: body) {
+            case .serverError(let code, _):
+                XCTAssertEqual(code, status)
+            default:
+                XCTFail("\(status) should map to serverError")
+            }
+        }
+        switch APIError.fromResponse(response(404), data: body) {
+        case .httpError(let code, _):
+            XCTAssertEqual(code, 404)
+        default:
+            XCTFail("404 should map to httpError")
+        }
+        XCTAssertNil(APIError.fromResponse(response(200), data: body))
     }
 }
