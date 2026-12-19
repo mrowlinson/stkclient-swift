@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "stkclient-swift",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v13), .iOS(.v16), .tvOS(.v16)],
     products: [
         .library(name: "STKClient", targets: ["STKClient"]),
         .executable(name: "stk", targets: ["stk"]),

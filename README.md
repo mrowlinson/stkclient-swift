@@ -17,9 +17,20 @@ Bypasses the 10MB email attachment limit by using Amazon's direct STK API with O
 - **XML hardening (#213):** the DOCTYPE pre-scan is stricter than defusedxml (`forbid_dtd=False`): a bare `<!DOCTYPE response>` with no entities is rejected here, and the literal text `<!DOCTYPE` inside CDATA/comments false-positives. Safe-side behavior, documented in `XMLParsing.swift`; parser-level delegate rejection covers non-UTF-8 encodings the text scan cannot see.
 - **`APIError` detail formatting (#202 / `8c87f22`):** upstream `json.dumps` defaults emit `", "`/`": "` separators and escape non-ASCII (`ensure_ascii=True`, e.g. `\ufffd`); Swift emits compact separators, sorted keys, and raw non-ASCII. Content-identical diagnostics; matching Python byte-for-byte would need a hand-written serializer.
 
+### Hardening ported back from ArticleKit (2026-12)
+
+ArticleKit vendored this package from April to December 2026 to get iOS support; its fixes are now here: typed `Sendable` errors with descriptions, OAuth redirect host/path validation and error passthrough, nested-element/CDATA-safe XML parsing, per-account hashed device cache with caller-TTL and clock-rollback checks, file inspection (regular-file size + CRC32 sent in `documentMetadata`), one retry with a fresh upload URL on 401/403, HTTPS-only upload URLs, expired-upload-URL and body `statusCode` checks, ephemeral URL sessions with timeouts, and private OS log messages.
+
+Host hooks (static, thread-safe; defaults keep CLI behavior):
+
+- `Client.cacheDirectoryProvider` — device cache directory (default `$XDG_DATA_HOME/stkclient-swift/cache`).
+- `Client.allowsPlaintextPersistence` — set `false` when credentials live in the Keychain; `save(to:)` then throws.
+- `APIError.redactsResponseBody` — HTTP error descriptions report only the body size.
+- `API.registrationDeviceName` — device name sent at registration instead of the host/device name.
+
 ## Requirements
 
-- macOS 13+ or Linux (with `libssl-dev`)
+- macOS 13+, iOS/iPadOS 16+, tvOS 16+ (library only; the `stk` CLI is for macOS/Linux), or Linux (with `libssl-dev`)
 - Swift 5.9+
 
 ## Installation

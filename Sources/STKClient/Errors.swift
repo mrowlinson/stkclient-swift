@@ -1,10 +1,15 @@
 import Foundation
 
-public enum APIError: Error, LocalizedError {
+public enum APIError: Error, LocalizedError, Sendable {
     case httpError(statusCode: Int, body: Data?)
     case authenticationRequired(statusCode: Int, body: Data?)
     case serverError(statusCode: Int, body: Data?)
-    case decodingError(underlying: any Error)
+    case invalidURL(String)
+    case nonHTTPResponse
+    case uploadURLRejected(statusCode: Int)
+    case serviceError(statusCode: Int)
+    case expiredUploadURL
+    case decodingError(description: String)
 
     public var isRetryable: Bool {
         switch self {
@@ -12,7 +17,8 @@ public enum APIError: Error, LocalizedError {
             return true
         case .httpError(let statusCode, _):
             return [408, 429, 502, 503, 504].contains(statusCode)
-        case .authenticationRequired, .decodingError:
+        case .authenticationRequired, .invalidURL, .nonHTTPResponse,
+             .uploadURLRejected, .serviceError, .expiredUploadURL, .decodingError:
             return false
         }
     }
@@ -22,11 +28,33 @@ public enum APIError: Error, LocalizedError {
         case .httpError(let statusCode, let body),
              .authenticationRequired(let statusCode, let body),
              .serverError(let statusCode, let body):
+            if Self.redactsResponseBody {
+                let byteCount = body?.count ?? 0
+                return "HTTP error \(statusCode) (response body: \(byteCount) bytes, redacted)"
+            }
             return "HTTP Error \(statusCode): \(Self.detailString(for: body))"
-        case .decodingError(let underlying):
-            return "Decoding error: \(underlying.localizedDescription)"
+        case .invalidURL(let value):
+            return "Invalid URL: \(value)"
+        case .nonHTTPResponse:
+            return "Server returned a non-HTTP response"
+        case .uploadURLRejected(let statusCode):
+            return "Upload URL rejected with HTTP \(statusCode)"
+        case .serviceError(let statusCode):
+            return "Send-to-Kindle service returned status \(statusCode)"
+        case .expiredUploadURL:
+            return "Send-to-Kindle upload URL expired"
+        case .decodingError(let description):
+            return "Decoding error: \(description)"
         }
     }
+
+    /// Host hook: when true, HTTP error descriptions report only the body size,
+    /// never the body text (for apps that show errors in UI or logs). Default false.
+    public static var redactsResponseBody: Bool {
+        get { redactsResponseBodyValue.value }
+        set { redactsResponseBodyValue.value = newValue }
+    }
+    private static let redactsResponseBodyValue = LockedValue(false)
 
     /// Renders a response body for diagnostics (upstream #202 slice): JSON bodies are
     /// re-serialized, other bodies are lossy UTF-8 decoded and JSON-quoted. Only a
@@ -67,7 +95,7 @@ public enum APIError: Error, LocalizedError {
 
     static func fromResponse(_ response: URLResponse, data: Data) -> APIError? {
         guard let http = response as? HTTPURLResponse else {
-            return .httpError(statusCode: 0, body: data)
+            return .nonHTTPResponse
         }
         switch http.statusCode {
         case 200...299:
@@ -82,18 +110,68 @@ public enum APIError: Error, LocalizedError {
     }
 }
 
-public enum SigningError: Error {
-    case invalidPEM
-    case keyCreationFailed((any Error)?)
-    case signingFailed((any Error)?)
+public enum SigningError: Error, LocalizedError, Sendable {
+    case invalidPEM(String)
+    case keyCreationFailed(String?)
+    case signingFailed(String?)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPEM(let reason):
+            "Invalid private key: \(reason)"
+        case .keyCreationFailed(let reason):
+            "Could not create signing key\(reason.map { ": \($0)" } ?? "")"
+        case .signingFailed(let reason):
+            "Could not sign request\(reason.map { ": \($0)" } ?? "")"
+        }
+    }
 }
 
-public enum OAuth2Error: Error {
+public enum OAuth2Error: Error, LocalizedError, Sendable {
+    case invalidRedirectURL
+    case unexpectedRedirect
+    case authorizationFailed(code: String, description: String?)
     case missingAuthorizationCode
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRedirectURL:
+            "Amazon returned an invalid OAuth redirect URL"
+        case .unexpectedRedirect:
+            "OAuth redirect did not come from the expected Amazon endpoint"
+        case .authorizationFailed(let code, let description):
+            "Amazon authorization failed (\(code))\(description.map { ": \($0)" } ?? "")"
+        case .missingAuthorizationCode:
+            "Amazon OAuth redirect did not contain an authorization code"
+        }
+    }
 }
 
-public enum ClientError: Error {
+public enum ClientError: Error, LocalizedError, Sendable {
     case invalidVersion
     case fileNotFound(String)
+    case fileUnreadable(path: String, reason: String)
+    case noTargetDevices
+    case fileChanged(expected: Int, actual: Int)
+    case plaintextPersistenceDisabled
     case xmlParsingFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidVersion:
+            "Unsupported STK client file version"
+        case .fileNotFound(let path):
+            "File not found: \(path)"
+        case .fileUnreadable(let path, let reason):
+            "File is not readable at \(path): \(reason)"
+        case .noTargetDevices:
+            "No target Kindle devices were selected"
+        case .fileChanged(let expected, let actual):
+            "File changed before upload (expected \(expected) bytes, found \(actual))"
+        case .plaintextPersistenceDisabled:
+            "Plaintext Kindle credential persistence is disabled; use Keychain storage"
+        case .xmlParsingFailed(let reason):
+            "Could not parse device registration response: \(reason)"
+        }
+    }
 }

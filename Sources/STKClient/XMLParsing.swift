@@ -1,7 +1,10 @@
 import Foundation
 
 extension DeviceInfo {
-    public static func fromXML(_ data: Data) throws -> DeviceInfo {
+    public static func fromXML(
+        _ data: Data,
+        registrationSerialNumber: String? = nil
+    ) throws -> DeviceInfo {
         // Layer 1 (cheap gate): reject DOCTYPE in UTF-8-decodable payloads before
         // parsing. Divergence from upstream defusedxml (#213, `forbid_dtd=False`):
         // defusedxml allows a bare `<!DOCTYPE response>` with no entities and does
@@ -59,13 +62,19 @@ extension DeviceInfo {
             accountPool: accountPool,
             userDirectedId: userDirectedId,
             userDeviceName: userDeviceName,
-            homeRegion: e["home_region"]
+            homeRegion: e["home_region"],
+            registrationSerialNumber: registrationSerialNumber
         )
     }
 }
 
 private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
-    private var currentText = ""
+    private struct ElementFrame {
+        let name: String
+        var text = ""
+    }
+
+    private var stack: [ElementFrame] = []
     var elements: [String: String] = [:]
     var foundForbiddenDeclaration = false
 
@@ -85,8 +94,8 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
     func parser(
         _ parser: XMLParser,
         foundExternalEntityDeclarationWithName name: String,
-        publicId: String?,
-        systemId: String?
+        publicID: String?,
+        systemID: String?
     ) {
         reject(parser)
     }
@@ -94,8 +103,8 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
     func parser(
         _ parser: XMLParser,
         foundUnparsedEntityDeclarationWithName name: String,
-        publicId: String?,
-        systemId: String?,
+        publicID: String?,
+        systemID: String?,
         notationName: String?
     ) {
         reject(parser)
@@ -104,8 +113,8 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
     func parser(
         _ parser: XMLParser,
         foundNotationDeclarationWithName name: String,
-        publicId: String?,
-        systemId: String?
+        publicID: String?,
+        systemID: String?
     ) {
         reject(parser)
     }
@@ -113,7 +122,7 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
     func parser(
         _ parser: XMLParser,
         resolveExternalEntityName name: String,
-        systemId: String?
+        systemID: String?
     ) -> Data? {
         reject(parser)
         return nil
@@ -126,11 +135,18 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
         qualifiedName: String?,
         attributes: [String: String] = [:]
     ) {
-        currentText = ""
+        stack.append(ElementFrame(name: elementName))
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        currentText += string
+        guard !stack.isEmpty else { return }
+        stack[stack.count - 1].text += string
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        guard !stack.isEmpty,
+              let string = String(data: CDATABlock, encoding: .utf8) else { return }
+        stack[stack.count - 1].text += string
     }
 
     func parser(
@@ -139,9 +155,13 @@ private class DeviceInfoXMLDelegate: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName: String?
     ) {
-        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            elements[elementName] = trimmed
+        guard let frame = stack.popLast() else { return }
+        let trimmed = frame.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, elements[frame.name] == nil {
+            elements[frame.name] = trimmed
+        }
+        if !stack.isEmpty {
+            stack[stack.count - 1].text += frame.text
         }
     }
 }

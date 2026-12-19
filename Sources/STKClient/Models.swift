@@ -10,6 +10,7 @@ public struct DeviceInfo: Codable, Sendable {
     public let userDirectedId: String
     public let userDeviceName: String
     public let homeRegion: String?
+    public let registrationSerialNumber: String?
 
     enum CodingKeys: String, CodingKey {
         case devicePrivateKey = "device_private_key"
@@ -21,6 +22,7 @@ public struct DeviceInfo: Codable, Sendable {
         case userDirectedId = "user_directed_id"
         case userDeviceName = "user_device_name"
         case homeRegion = "home_region"
+        case registrationSerialNumber = "registration_serial_number"
     }
 
     public init(
@@ -32,7 +34,8 @@ public struct DeviceInfo: Codable, Sendable {
         accountPool: String,
         userDirectedId: String,
         userDeviceName: String,
-        homeRegion: String? = nil
+        homeRegion: String? = nil,
+        registrationSerialNumber: String? = nil
     ) {
         self.devicePrivateKey = devicePrivateKey
         self.adpToken = adpToken
@@ -43,6 +46,7 @@ public struct DeviceInfo: Codable, Sendable {
         self.userDirectedId = userDirectedId
         self.userDeviceName = userDeviceName
         self.homeRegion = homeRegion
+        self.registrationSerialNumber = registrationSerialNumber
     }
 }
 
@@ -67,4 +71,14 @@ public struct GetUploadUrlResponse: Decodable, Sendable {
 public struct SendToKindleResponse: Decodable, Sendable {
     public let sku: String
     public let statusCode: Int
+}
+
+extension GetUploadUrlResponse {
+    var isExpired: Bool {
+        guard expiryTime > 0 else { return true }
+        let timestamp = expiryTime > 10_000_000_000
+            ? TimeInterval(expiryTime) / 1_000
+            : TimeInterval(expiryTime)
+        return timestamp <= Date().timeIntervalSince1970
+    }
 }

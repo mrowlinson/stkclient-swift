@@ -1,3 +1,4 @@
+import Crypto
 import Foundation
 
 // MARK: - File format detection
@@ -76,15 +77,15 @@ public struct DefaultLogger: STKLogger {
     public init() {}
 
     public func debug(_ message: String) {
-        logger.debug("\(message, privacy: .public)")
+        logger.debug("\(message, privacy: .private)")
     }
 
     public func info(_ message: String) {
-        logger.info("\(message, privacy: .public)")
+        logger.info("\(message, privacy: .private)")
     }
 
     public func error(_ message: String) {
-        logger.error("\(message, privacy: .public)")
+        logger.error("\(message, privacy: .private)")
     }
 }
 #else
@@ -105,19 +106,21 @@ public struct DefaultLogger: STKLogger {
 
 // MARK: - Device caching
 
-struct DeviceCache: Codable {
+struct DeviceCache: Codable, Sendable {
     let devices: [OwnedDevice]
     let timestamp: Date
     let ttlSeconds: TimeInterval
 
-    var isExpired: Bool {
-        Date().timeIntervalSince(timestamp) > ttlSeconds
+    func isExpired(requestedTTL: TimeInterval, now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince(timestamp)
+        let effectiveTTL = min(ttlSeconds, max(0, requestedTTL))
+        return age < 0 || age > effectiveTTL
     }
 }
 
 // MARK: - Client
 
-public struct Client {
+public struct Client: Sendable {
     public let deviceInfo: DeviceInfo
     public let signer: Signer
     public let logger: STKLogger
@@ -131,10 +134,10 @@ public struct Client {
     public func getOwnedDevices(
         useCache: Bool = true, cacheTTL: TimeInterval = 300
     ) async throws -> [OwnedDevice] {
-        let cachePath = Self.cachePath
+        let cachePath = Self.cachePath(for: deviceInfo.userDirectedId)
 
-        if useCache, let cached = Self.loadDeviceCache(from: cachePath, logger: logger),
-           !cached.isExpired {
+        if useCache, let cached = await Self.loadDeviceCache(from: cachePath, logger: logger),
+           !cached.isExpired(requestedTTL: cacheTTL) {
             logger.debug("Using cached device list")
             return cached.devices
         }
@@ -142,7 +145,7 @@ public struct Client {
         let devices = try await API.getListOfOwnedDevices(signer: signer).ownedDevices
 
         let cache = DeviceCache(devices: devices, timestamp: Date(), ttlSeconds: cacheTTL)
-        Self.saveDeviceCache(cache, to: cachePath, logger: logger)
+        await Self.saveDeviceCache(cache, to: cachePath, logger: logger)
 
         return devices
     }
@@ -154,21 +157,31 @@ public struct Client {
         title: String,
         format: String,
         forceConvert: Bool = false,
-        onProgress: ((Int64, Int64) -> Void)? = nil
+        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> String {
-        guard let values = try? filePath.resourceValues(forKeys: [.fileSizeKey]),
-              let fileSize = values.fileSize else {
-            throw ClientError.fileNotFound(filePath.path)
+        guard !targetDeviceSerialNumbers.isEmpty else {
+            throw ClientError.noTargetDevices
         }
+        let inspection = try await Self.inspectFile(at: filePath)
+        let fileSize = inspection.size
 
         logger.info("Requesting upload URL for \(fileSize) bytes")
-        let upload = try await API.getUploadUrl(signer: signer, fileSize: fileSize)
+        var upload = try await API.getUploadUrl(signer: signer, fileSize: fileSize)
 
         logger.info("Uploading file")
-        try await API.uploadFile(
-            url: upload.uploadUrl, fileSize: fileSize, filePath: filePath,
-            onProgress: onProgress
-        )
+        do {
+            try await API.uploadFile(
+                url: upload.uploadUrl, fileSize: fileSize, filePath: filePath,
+                onProgress: onProgress
+            )
+        } catch APIError.uploadURLRejected {
+            logger.info("Upload URL rejected; requesting one fresh URL")
+            upload = try await API.getUploadUrl(signer: signer, fileSize: fileSize)
+            try await API.uploadFile(
+                url: upload.uploadUrl, fileSize: fileSize, filePath: filePath,
+                onProgress: onProgress
+            )
+        }
 
         logger.info("Sending to \(targetDeviceSerialNumbers.count) device(s)")
         let result = try await API.sendToKindle(
@@ -179,13 +192,20 @@ public struct Client {
             title: title,
             format: format,
             fileSize: fileSize,
-            forceConvert: forceConvert
+            forceConvert: forceConvert,
+            crc32: inspection.crc32
         )
         return result.sku
     }
 
     public func logout() async throws {
-        try await API.logout(signer: signer)
+        do {
+            try await API.logout(signer: signer)
+        } catch {
+            await Self.clearDeviceCache(for: deviceInfo.userDirectedId)
+            throw error
+        }
+        await Self.clearDeviceCache(for: deviceInfo.userDirectedId)
     }
 
     public static func load(from url: URL) throws -> Client {
@@ -197,7 +217,18 @@ public struct Client {
         return try Client(deviceInfo: clientFile.deviceInfo)
     }
 
+    /// Host hook: set false when credentials live elsewhere (e.g. Keychain);
+    /// `save(to:)` then throws instead of writing plaintext. Default true.
+    public static var allowsPlaintextPersistence: Bool {
+        get { allowsPlaintextPersistenceValue.value }
+        set { allowsPlaintextPersistenceValue.value = newValue }
+    }
+    private static let allowsPlaintextPersistenceValue = LockedValue(true)
+
     public func save(to url: URL) throws {
+        guard Self.allowsPlaintextPersistence else {
+            throw ClientError.plaintextPersistenceDisabled
+        }
         let clientFile = ClientFile(version: 1, deviceInfo: deviceInfo)
         let data = try JSONEncoder().encode(clientFile)
         try data.write(to: url, options: .atomic)
@@ -209,7 +240,11 @@ public struct Client {
     public static let defaultClientPath = "$XDG_DATA_HOME/stkclient-swift/client.json"
 
     public static func resolveClientPath(_ path: String) -> URL {
+        #if os(macOS)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        #else
+        let home = NSHomeDirectory()
+        #endif
         let dataHome = ProcessInfo.processInfo.environment["XDG_DATA_HOME"]
             ?? "\(home)/.local/share"
         let resolved = path.replacingOccurrences(of: "$XDG_DATA_HOME", with: dataHome)
@@ -218,39 +253,153 @@ public struct Client {
 
     // MARK: - Device cache helpers
 
-    private static var cachePath: URL {
-        resolveClientPath("$XDG_DATA_HOME/stkclient-swift/device_cache.json")
+    /// Host hook: directory for the per-account device cache, read on each use.
+    /// nil (default) = `$XDG_DATA_HOME/stkclient-swift/cache`.
+    public static var cacheDirectoryProvider: (@Sendable () -> URL)? {
+        get { cacheDirectoryProviderValue.value }
+        set { cacheDirectoryProviderValue.value = newValue }
+    }
+    private static let cacheDirectoryProviderValue = LockedValue<(@Sendable () -> URL)?>(nil)
+
+    private static var cacheDirectory: URL {
+        cacheDirectoryProvider?()
+            ?? resolveClientPath("$XDG_DATA_HOME/stkclient-swift/cache")
     }
 
-    private static func loadDeviceCache(from url: URL, logger: STKLogger? = nil) -> DeviceCache? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        do {
-            return try JSONDecoder().decode(DeviceCache.self, from: data)
-        } catch {
-            logger?.debug("Failed to decode device cache: \(error.localizedDescription)")
-            return nil
+    static func cachePath(for accountID: String) -> URL {
+        let digest = SHA256.hash(data: Data(accountID.utf8))
+        let key = digest.map { String(format: "%02x", $0) }.joined()
+        return cacheDirectory.appendingPathComponent("device_cache-\(key).json")
+    }
+
+    public static func clearDeviceCache() {
+        try? FileManager.default.removeItem(at: cacheDirectory)
+        let legacyPath = resolveClientPath("$XDG_DATA_HOME/stkclient-swift/device_cache.json")
+        try? FileManager.default.removeItem(at: legacyPath)
+    }
+
+    private static func clearDeviceCache(for accountID: String) async {
+        let url = cachePath(for: accountID)
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: url)
+        }.value
+    }
+
+    private static func loadDeviceCache(
+        from url: URL, logger: STKLogger? = nil
+    ) async -> DeviceCache? {
+        let result: (cache: DeviceCache?, failure: String?) = await Task.detached(priority: .utility) {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return (nil, nil)
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                return (try JSONDecoder().decode(DeviceCache.self, from: data), nil)
+            } catch {
+                return (nil, error.localizedDescription)
+            }
+        }.value
+        if let failure = result.failure {
+            logger?.debug("Failed to decode device cache: \(failure)")
+        }
+        return result.cache
+    }
+
+    private static func saveDeviceCache(
+        _ cache: DeviceCache, to url: URL, logger: STKLogger? = nil
+    ) async {
+        let failure: String? = await Task.detached(priority: .utility) {
+            do {
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                let data = try JSONEncoder().encode(cache)
+                #if os(iOS)
+                try data.write(to: url, options: [.atomic, .completeFileProtection])
+                #else
+                try data.write(to: url, options: .atomic)
+                #endif
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600], ofItemAtPath: url.path
+                )
+                var excludedURL = url
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try excludedURL.setResourceValues(values)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }.value
+        if let failure {
+            logger?.debug("Failed to write device cache: \(failure)")
         }
     }
 
-    private static func saveDeviceCache(_ cache: DeviceCache, to url: URL, logger: STKLogger? = nil) {
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(cache)
-            try data.write(to: url, options: .atomic)
-        } catch {
-            logger?.debug("Failed to write device cache: \(error.localizedDescription)")
+    struct FileInspection: Sendable {
+        let size: Int
+        let crc32: UInt32
+    }
+
+    static func inspectFile(at url: URL) async throws -> FileInspection {
+        try await Task.detached(priority: .utility) {
+            let size = try API.regularFileSize(at: url)
+            let handle: FileHandle
+            do {
+                handle = try FileHandle(forReadingFrom: url)
+            } catch {
+                throw ClientError.fileUnreadable(
+                    path: url.path, reason: error.localizedDescription
+                )
+            }
+            defer { try? handle.close() }
+
+            var crc: UInt32 = 0xFFFF_FFFF
+            while let data = try handle.read(upToCount: 64 * 1_024), !data.isEmpty {
+                for byte in data {
+                    crc = Self.crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+                }
+            }
+            return FileInspection(size: size, crc32: crc ^ 0xFFFF_FFFF)
+        }.value
+    }
+
+    private static let crc32Table: [UInt32] = (0..<256).map { index in
+        var value = UInt32(index)
+        for _ in 0..<8 {
+            value = (value & 1) == 1
+                ? 0xEDB8_8320 ^ (value >> 1)
+                : value >> 1
         }
+        return value
     }
 }
 
-struct ClientFile: Codable {
-    let version: Int
-    let deviceInfo: DeviceInfo
+/// On-disk/Keychain envelope for a registered client (`version` 1).
+public struct ClientFile: Codable, Sendable {
+    public let version: Int
+    public let deviceInfo: DeviceInfo
+
+    public init(version: Int, deviceInfo: DeviceInfo) {
+        self.version = version
+        self.deviceInfo = deviceInfo
+    }
 
     enum CodingKeys: String, CodingKey {
         case version
         case deviceInfo = "device_info"
+    }
+}
+
+/// Lock-guarded value for the host-hook statics above.
+final class LockedValue<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+
+    init(_ value: Value) { stored = value }
+
+    var value: Value {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
     }
 }

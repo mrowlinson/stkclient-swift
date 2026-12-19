@@ -1,5 +1,6 @@
 import Crypto
 import Foundation
+import os
 
 #if canImport(Security)
 @preconcurrency import Security
@@ -26,6 +27,13 @@ final class RSAKeyHandle: @unchecked Sendable {
 // MARK: - Signer
 
 public struct Signer: Sendable {
+    private static let signingDateFormatterLock = OSAllocatedUnfairLock()
+    nonisolated(unsafe) private static let signingDateFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
     #if canImport(Security)
     private let privateKey: SecKey
     #else
@@ -64,10 +72,7 @@ public struct Signer: Sendable {
 
         guard keySize == 256 else {
             throw SigningError.signingFailed(
-                NSError(
-                    domain: "STKClient", code: -1,
-                    userInfo: [NSLocalizedDescriptionKey: "Expected 2048-bit RSA key, got \(keySize * 8)-bit"]
-                )
+                "Expected 2048-bit RSA key, got \(keySize * 8)-bit"
             )
         }
 
@@ -83,7 +88,9 @@ public struct Signer: Sendable {
         guard let result = SecKeyCreateSignature(
             privateKey, .rsaSignatureRaw, padded as CFData, &error
         ) else {
-            throw SigningError.signingFailed(error?.takeRetainedValue())
+            throw SigningError.signingFailed(
+                error?.takeRetainedValue().localizedDescription
+            )
         }
 
         var signatureBytes = result as Data
@@ -99,23 +106,19 @@ public struct Signer: Sendable {
     }
 
     static func getSigningDate() -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.string(from: Date())
+        signingDateFormatterLock.withLock {
+            signingDateFormatter.string(from: Date())
+        }
     }
 
     // MARK: - Platform-specific key loading
 
     #if canImport(Security)
     static func loadPKCS1PrivateKey(pem: String) throws -> SecKey {
-        let base64 = pem
-            .replacingOccurrences(of: "-----BEGIN RSA PRIVATE KEY-----", with: "")
-            .replacingOccurrences(of: "-----END RSA PRIVATE KEY-----", with: "")
-            .components(separatedBy: .whitespacesAndNewlines)
-            .joined()
+        let base64 = try extractPKCS1Base64(from: pem)
 
         guard let derData = Data(base64Encoded: base64) else {
-            throw SigningError.invalidPEM
+            throw SigningError.invalidPEM("RSA private-key body is not valid base64")
         }
 
         let attributes: [String: Any] = [
@@ -126,25 +129,33 @@ public struct Signer: Sendable {
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateWithData(derData as CFData, attributes as CFDictionary, &error)
         else {
-            throw SigningError.keyCreationFailed(error?.takeRetainedValue())
+            throw SigningError.keyCreationFailed(
+                error?.takeRetainedValue().localizedDescription
+            )
         }
 
         return key
     }
     #else
     static func loadPKCS1PrivateKey(pem: String) throws -> RSAKeyHandle {
-        let pemData = Data(pem.utf8)
+        let base64 = try extractPKCS1Base64(from: pem)
+        let normalizedPEM = """
+        -----BEGIN RSA PRIVATE KEY-----
+        \(base64)
+        -----END RSA PRIVATE KEY-----
+        """
+        let pemData = Data(normalizedPEM.utf8)
         return try pemData.withUnsafeBytes { ptr in
             guard let baseAddress = ptr.baseAddress else {
-                throw SigningError.invalidPEM
+                throw SigningError.invalidPEM("RSA private-key body is empty")
             }
             guard let bio = BIO_new_mem_buf(baseAddress, Int32(pemData.count)) else {
-                throw SigningError.invalidPEM
+                throw SigningError.invalidPEM("OpenSSL could not read the PEM buffer")
             }
             defer { BIO_free(bio) }
 
             guard let rsa = PEM_read_bio_RSAPrivateKey(bio, nil, nil, nil) else {
-                throw SigningError.keyCreationFailed(nil)
+                throw SigningError.keyCreationFailed("OpenSSL rejected the PKCS#1 key")
             }
 
             return RSAKeyHandle(OpaquePointer(rsa))
@@ -168,9 +179,34 @@ public struct Signer: Sendable {
             }
         }
         guard result >= 0 else {
-            throw SigningError.signingFailed(nil)
+            throw SigningError.signingFailed("OpenSSL RSA operation failed")
         }
-        return output.prefix(Int(result))
+        guard result == rsaSize else {
+            throw SigningError.signingFailed(
+                "Expected \(rsaSize)-byte signature, got \(result) bytes"
+            )
+        }
+        return output
     }
     #endif
+
+    private static func extractPKCS1Base64(from pem: String) throws -> String {
+        if pem.contains("-----BEGIN PRIVATE KEY-----") {
+            throw SigningError.invalidPEM("PKCS#8 keys are not supported; expected PKCS#1")
+        }
+        let begin = "-----BEGIN RSA PRIVATE KEY-----"
+        let end = "-----END RSA PRIVATE KEY-----"
+        guard let beginRange = pem.range(of: begin),
+              let endRange = pem.range(of: end),
+              beginRange.upperBound <= endRange.lowerBound else {
+            throw SigningError.invalidPEM("missing PKCS#1 BEGIN/END markers")
+        }
+        let body = pem[beginRange.upperBound..<endRange.lowerBound]
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+        guard !body.isEmpty else {
+            throw SigningError.invalidPEM("RSA private-key body is empty")
+        }
+        return body
+    }
 }

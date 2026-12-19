@@ -1,19 +1,25 @@
 import Crypto
 import Foundation
 
-public struct OAuth2 {
+public struct OAuth2: Sendable {
+    private static let redirectDomains: Set<String> = [
+        "amazon.ae", "amazon.ca", "amazon.cn", "amazon.co.jp", "amazon.co.uk",
+        "amazon.co.za", "amazon.com", "amazon.com.au", "amazon.com.be",
+        "amazon.com.br", "amazon.com.mx", "amazon.com.tr", "amazon.de",
+        "amazon.eg", "amazon.es", "amazon.fr", "amazon.ie", "amazon.in",
+        "amazon.it", "amazon.nl", "amazon.pl", "amazon.sa", "amazon.se",
+        "amazon.sg",
+    ]
+
     public let verifier: String
 
     public init(verifier: String? = nil) {
         if let verifier = verifier {
             self.verifier = verifier
         } else {
-            var bytes = [UInt8](repeating: 0, count: 32)
-            var rng = SystemRandomNumberGenerator()
-            for i in 0..<bytes.count {
-                bytes[i] = UInt8.random(in: 0...255, using: &rng)
-            }
-            self.verifier = base64URLEncode(Data(bytes))
+            self.verifier = base64URLEncode(
+                Data((0..<32).map { _ in UInt8.random(in: .min ... .max) })
+            )
         }
     }
 
@@ -41,9 +47,12 @@ public struct OAuth2 {
             ("disableLoginPrepopulate", "1"),
         ]
 
-        var components = URLComponents(string: "https://www.amazon.com/ap/signin")!
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.amazon.com"
+        components.path = "/ap/signin"
         components.queryItems = params.map { URLQueryItem(name: $0.0, value: $0.1) }
-        return components.url!.absoluteString
+        return components.url?.absoluteString ?? "https://www.amazon.com/ap/signin"
     }
 
     public func createClient(redirectURL: String) async throws -> Client {
@@ -57,9 +66,29 @@ public struct OAuth2 {
 
     public static func parseAuthorizationCode(from redirectURL: String) throws -> String {
         guard let components = URLComponents(string: redirectURL),
-              let code = components.queryItems?.first(
-                  where: { $0.name == "openid.oa2.authorization_code" }
-              )?.value else {
+              let host = components.host?.lowercased() else {
+            throw OAuth2Error.invalidRedirectURL
+        }
+        guard components.scheme?.lowercased() == "https",
+              redirectDomains.contains(where: {
+                  host == $0 || host == "www.\($0)"
+              }),
+              components.path == "/gp/sendtokindle" else {
+            throw OAuth2Error.unexpectedRedirect
+        }
+
+        let items = components.queryItems ?? []
+        if let errorCode = items.first(where: {
+            $0.name == "openid.oa2.error" || $0.name == "error"
+        })?.value {
+            let description = items.first(where: {
+                $0.name == "openid.oa2.error_description" || $0.name == "error_description"
+            })?.value
+            throw OAuth2Error.authorizationFailed(code: errorCode, description: description)
+        }
+        guard let code = items.first(
+            where: { $0.name == "openid.oa2.authorization_code" }
+        )?.value, !code.isEmpty else {
             throw OAuth2Error.missingAuthorizationCode
         }
         return code
